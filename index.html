@@ -511,10 +511,8 @@ select option{background:var(--surface2)}
 </div>
 
 <script>
-// Auto-detect: if opened from Railway, use same origin; else use localhost
-const API = (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
-  ? 'http://localhost:5050'
-  : location.origin;
+// السيرفر دائماً في نفس المصدر (يعمل محلياً وعلى Railway)
+const API = location.origin;
 let file=null,segs=[],srtTxt='',vttTxt='';
 let subStyle='classic',vidUrl=null,finalSegs=[];
 let selSet=new Set(),useTrans=true;
@@ -532,13 +530,16 @@ window.onload=()=>{
 async function checkServer(){
   const dot=document.getElementById('statusDot'),txt=document.getElementById('statusText');
   try{
-    const r=await fetch(`${API}/api/health`,{signal:AbortSignal.timeout(3000)});
+    const r=await fetch(`${API}/api/health`,{signal:AbortSignal.timeout(5000)});
     const d=await r.json();
     dot.className='status-dot ok';
     txt.textContent=`السيرفر متصل ✓ — FFmpeg ${d.ffmpeg?'متاح ✓':'غير متاح ✗'}`;
   }catch{
     dot.className='status-dot err';
-    txt.innerHTML='السيرفر غير متصل ✗ — <strong>شغّل: <code>python server.py</code></strong>';
+    const isLocal = location.hostname==='localhost'||location.hostname==='127.0.0.1';
+    txt.innerHTML = isLocal
+      ? 'السيرفر غير متصل ✗ — <strong>شغّل: <code>python server.py</code></strong>'
+      : 'جارٍ تحميل السيرفر... انتظر ثانية وأعد تحميل الصفحة 🔄';
   }
 }
 
