@@ -1,11 +1,10 @@
 """
 مُترجم الفيديو — Backend بـ Python/Flask
-ضع server.py و index.html في نفس المجلد وشغّل: python server.py
 """
-
 import os
 import re
 import json
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -13,8 +12,6 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_file, send_from_directory
 from flask_cors import CORS
 
-# ── App setup ─────────────────────────────────────────────────
-# يخدم index.html من نفس مجلد server.py مباشرة
 BASE_DIR = Path(__file__).parent
 app = Flask(__name__, static_folder=str(BASE_DIR))
 CORS(app)
@@ -22,28 +19,36 @@ CORS(app)
 UPLOAD_DIR = Path(tempfile.gettempdir()) / 'subtitle_app'
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-# ── Serve frontend ────────────────────────────────────────────
+# Find ffmpeg path at startup
+FFMPEG = shutil.which('ffmpeg') or 'ffmpeg'
+
 @app.route('/')
 def index():
     return send_from_directory(str(BASE_DIR), 'index.html')
 
-# ── Health check ──────────────────────────────────────────────
 @app.route('/api/health')
 def health():
-    result = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True)
-    return jsonify({'status': 'ok', 'ffmpeg': result.returncode == 0})
+    ffmpeg_path = shutil.which('ffmpeg')
+    has_ffmpeg = ffmpeg_path is not None
+    return jsonify({
+        'status': 'ok',
+        'ffmpeg': has_ffmpeg,
+        'ffmpeg_path': ffmpeg_path or 'not found'
+    })
 
-# ── Burn subtitles into video ─────────────────────────────────
 @app.route('/api/burn', methods=['POST'])
 def burn_subtitles():
     if 'video' not in request.files:
         return jsonify({'error': 'لم يتم إرسال ملف الفيديو'}), 400
 
-    video_file  = request.files['video']
-    subs_json   = request.form.get('subtitles', '[]')
-    style     = request.form.get('style', 'classic')
-    pos_raw   = request.form.get('position', 'bottom')
-    position  = pos_raw if pos_raw in ('top', 'bottom') else 'bottom'
+    # Check FFmpeg available
+    if not shutil.which('ffmpeg'):
+        return jsonify({'error': 'FFmpeg غير مثبّت على السيرفر'}), 500
+
+    video_file = request.files['video']
+    subs_json  = request.form.get('subtitles', '[]')
+    style      = request.form.get('style', 'classic')
+    position   = request.form.get('position', 'bottom')
     try:
         font_size = int(request.form.get('font_size', 28))
     except (ValueError, TypeError):
@@ -60,8 +65,8 @@ def burn_subtitles():
     job_dir = UPLOAD_DIR / str(uuid.uuid4())[:8]
     job_dir.mkdir(exist_ok=True)
 
-    orig_name  = video_file.filename or 'input.mp4'
-    ext        = Path(orig_name).suffix.lower() or '.mp4'
+    orig_name   = video_file.filename or 'input.mp4'
+    ext         = Path(orig_name).suffix.lower() or '.mp4'
     input_path  = job_dir / f'input{ext}'
     ass_path    = job_dir / 'subs.ass'
     output_path = job_dir / 'output.mp4'
@@ -88,9 +93,11 @@ def burn_subtitles():
 
 
 def run_ffmpeg(input_path, ass_path, output_path):
+    # Escape path for FFmpeg filter (cross-platform)
     ass_str = str(ass_path).replace('\\', '/').replace(':', '\\:')
+
     cmd = [
-        'ffmpeg', '-i', str(input_path),
+        FFMPEG, '-i', str(input_path),
         '-vf', f"ass='{ass_str}'",
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '22',
         '-c:a', 'aac', '-b:a', '192k',
@@ -105,7 +112,7 @@ def run_ffmpeg(input_path, ass_path, output_path):
             return False, err
         return True, None
     except subprocess.TimeoutExpired:
-        return False, 'انتهت مهلة FFmpeg'
+        return False, 'انتهت مهلة FFmpeg (10 دقائق)'
     except Exception as e:
         return False, str(e)
 
@@ -121,7 +128,6 @@ def generate_ass(segments, style, font_size, position):
     }
     s = styles_map.get(style, styles_map['classic'])
     alignment = 8 if position == 'top' else 2
-    margin_v  = 25
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -131,7 +137,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{font_size},{s['color']},&H000000FF,&H00000000,{s['back']},{s['bold']},0,0,0,100,100,0,0,{s['border']},{s['outline']},{s['shadow']},{alignment},10,10,{margin_v},1
+Style: Default,Arial,{font_size},{s['color']},&H000000FF,&H00000000,{s['back']},{s['bold']},0,0,0,100,100,0,0,{s['border']},{s['outline']},{s['shadow']},{alignment},10,10,25,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -141,8 +147,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         text = (seg.get('trans') or seg.get('text', '')).strip()
         text = text.replace('\\', '\\\\').replace('{', '\\{').replace('\n', '\\N')
         if text:
-            events.append(f"Dialogue: 0,{ass_time(seg['start'])},{ass_time(seg['end'])},Default,,0,0,0,,{text}")
-
+            events.append(
+                f"Dialogue: 0,{ass_time(seg['start'])},{ass_time(seg['end'])},Default,,0,0,0,,{text}"
+            )
     return header + '\n'.join(events) + '\n'
 
 
@@ -158,6 +165,6 @@ if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5050))
     print('=' * 50)
     print('مُترجم الفيديو — Server')
-    print(f'افتح المتصفح على: http://localhost:{port}')
+    print(f'http://localhost:{port}')
     print('=' * 50)
     app.run(host='0.0.0.0', port=port, debug=False)
